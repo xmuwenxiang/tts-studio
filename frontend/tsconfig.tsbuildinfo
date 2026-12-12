@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/apidocstab.tsx","./src/components/audiorecorder.tsx","./src/components/historytab.tsx","./src/components/voicestab.tsx","./src/components/waveformplayer.tsx","./src/components/workbenchtab.tsx"],"version":"5.9.3"}

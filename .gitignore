@@ -1,0 +1,31 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Upstream vendor & downloaded model weights
+vendor/
+models/
+
+# Runtime data & generated audio
+data/
+*.db
+*.sqlite3
+*.wav
+*.mp3
+*.flac
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# Logs, temporary & QA files
+*.log
+qa_screenshots/
+.DS_Store
+.env
+.env.local
