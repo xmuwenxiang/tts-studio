@@ -21,10 +21,18 @@
 
 ---
 
-## 快速启动
+## 快速启动与服务管理
 
 ```bash
+# 前台启动
 ./start.sh
+
+# 后台守护启动 / 查看状态 / 查看日志 / 重启 / 停止
+./start.sh start -d
+./start.sh status
+./start.sh logs
+./start.sh restart -d
+./start.sh stop
 ```
 
 启动完成后访问：
