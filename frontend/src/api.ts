@@ -1,4 +1,13 @@
-import type { HistoryItem, HistoryResponse, SystemStatus, VoicesResponse, CustomVoice } from './types';
+import type {
+  CustomVoice,
+  EngineId,
+  EngineStatus,
+  HistoryItem,
+  HistoryResponse,
+  OmniVoiceOptionsResponse,
+  SystemStatus,
+  VoicesResponse,
+} from './types';
 
 let _apiKey = localStorage.getItem('voxcpm_api_key') || '';
 
@@ -42,6 +51,30 @@ export async function fetchSystemStatus(): Promise<SystemStatus> {
   return res.json();
 }
 
+export async function fetchOmniVoiceOptions(): Promise<OmniVoiceOptionsResponse> {
+  const res = await fetch('/api/engines/omnivoice/options', { headers: authHeaders() });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function loadEngine(engineId: EngineId): Promise<EngineStatus> {
+  const res = await fetch(`/api/engines/${encodeURIComponent(engineId)}/load`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function unloadEngine(engineId: EngineId): Promise<EngineStatus> {
+  const res = await fetch(`/api/engines/${encodeURIComponent(engineId)}/unload`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
 export async function fetchVoices(): Promise<VoicesResponse> {
   const res = await fetch('/api/voices', { headers: authHeaders() });
   if (!res.ok) throw new Error(await parseError(res));
@@ -69,12 +102,14 @@ export async function deleteVoice(voiceId: string): Promise<void> {
 export async function fetchHistory(params: {
   limit?: number;
   offset?: number;
+  engine?: string;
   mode?: string;
   search?: string;
 }): Promise<HistoryResponse> {
   const sp = new URLSearchParams();
   if (params.limit != null) sp.set('limit', String(params.limit));
   if (params.offset != null) sp.set('offset', String(params.offset));
+  if (params.engine && params.engine !== 'all') sp.set('engine', params.engine);
   if (params.mode && params.mode !== 'all') sp.set('mode', params.mode);
   if (params.search && params.search.trim()) sp.set('search', params.search.trim());
 
@@ -147,7 +182,6 @@ export async function streamSpeech(
   formData: FormData,
   callbacks?: StreamCallbacks,
 ): Promise<StreamSpeechResult> {
-  // Use raw PCM stream so WebAudio / browser client can cleanly assemble & play with exact RIFF header
   formData.set('format', 'pcm');
   const t0 = performance.now();
   const res = await fetch('/api/tts/stream', {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chromium QA script for VoxCPM Studio web workbench."""
+"""Headless Chromium QA script for dual-engine VoxCPM2 & OmniVoice Studio web workbench."""
 
 from __future__ import annotations
 
@@ -50,17 +50,26 @@ def main() -> None:
             lambda req: failed_requests.append(f"FAILED {req.url} ({req.failure})"),
         )
 
-        # 1. Open Workbench Main Page & run a real UI synthesis to verify WaveformPlayer
+        # 1. Open Workbench & verify Dual-Engine Cards
         page.goto(base_url, wait_until="networkidle", timeout=30000)
-        page.wait_for_selector("text=VoxCPM Studio", timeout=15000)
-        page.wait_for_selector("text=MPS 就绪", timeout=15000)
-        page.fill("#tts-text", "你好，这是网页工作台的端到端实测语音。")
-        page.get_by_role("button", name="开始语音合成").click()
+        page.wait_for_selector("text=选择语音合成引擎", timeout=15000)
+        page.wait_for_selector("text=24kHz · 600+语种", timeout=15000)
+
+        # Switch to OmniVoice engine and run a real synthesis in UI
+        page.locator("text=24kHz · 600+语种").click()
+        page.wait_for_selector("text=非语言表情标签", timeout=10000)
+        page.wait_for_selector("text=目标语种", timeout=10000)
+        page.wait_for_selector("text=OmniVoice 结构化音色属性", timeout=10000)
+
+        # Pick quick example & 16-step fast mode, then generate
+        page.get_by_role("button", name="非语言笑声").click()
+        page.get_by_role("button", name="16 极速").click()
+        page.get_by_role("button", name="开始语音合成 (OmniVoice)").click()
         page.wait_for_selector("text=保存为克隆音色", timeout=60000)
         page.evaluate("window.scrollTo(0, 0)")
-        page.wait_for_timeout(800)
-        workbench_shot = out_dir / "01_workbench.png"
-        page.screenshot(path=str(workbench_shot), full_page=True)
+        page.wait_for_timeout(600)
+        omni_shot = out_dir / "01_workbench_omnivoice.png"
+        page.screenshot(path=str(omni_shot), full_page=True)
 
         # 2. Switch to Voices Library Tab
         page.get_by_role("button", name="音色库", exact=True).click()
@@ -70,32 +79,27 @@ def main() -> None:
         voices_shot = out_dir / "02_voices.png"
         page.screenshot(path=str(voices_shot), full_page=True)
 
-        # 3. Switch to Generation History Tab
+        # 3. Switch to Generation History Tab (verify OmniVoice badge)
         page.get_by_role("button", name="生成历史", exact=True).click()
-        page.wait_for_timeout(500)
+        page.wait_for_selector("text=全部引擎", timeout=10000)
+        page.wait_for_timeout(400)
         history_shot = out_dir / "03_history.png"
         page.screenshot(path=str(history_shot), full_page=True)
 
-        # 4. Switch to API Docs Center Tab
+        # 4. Switch to API Docs Center Tab (verify Dual-Engine status & OmniVoice snippet)
         page.get_by_role("button", name="API 文档中心", exact=True).click()
-        page.wait_for_selector("text=实时服务与模型运行状态", timeout=10000)
+        page.wait_for_selector("text=双引擎实时运行状态与内存管理", timeout=10000)
         page.wait_for_selector("text=一键复制 API 调用示例", timeout=10000)
         page.wait_for_timeout(400)
         docs_shot = out_dir / "04_api_docs.png"
         page.screenshot(path=str(docs_shot), full_page=True)
-
-        # 5. Return to Workbench and trigger a quick UI check of clone tab
-        page.get_by_role("button", name="语音合成", exact=True).click()
-        page.get_by_role("button", name="可控克隆").click()
-        page.wait_for_selector("text=参考音频来源", timeout=10000)
-        page.wait_for_timeout(300)
 
         browser.close()
 
     report = {
         "base_url": base_url,
         "screenshots": [
-            str(workbench_shot.resolve()),
+            str(omni_shot.resolve()),
             str(voices_shot.resolve()),
             str(history_shot.resolve()),
             str(docs_shot.resolve()),

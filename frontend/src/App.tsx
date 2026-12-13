@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   fetchHistory,
+  fetchOmniVoiceOptions,
   fetchSystemStatus,
   fetchVoices,
   getApiKey,
@@ -23,7 +24,9 @@ import type {
   ActiveTab,
   BuiltinVoice,
   CustomVoice,
+  EngineId,
   HistoryItem,
+  OmniVoiceOptionsResponse,
   OpenAIVoiceAlias,
   OutputFormat,
   SystemStatus,
@@ -38,24 +41,35 @@ interface ToastMessage {
 }
 
 const DEFAULT_DRAFT: WorkbenchDraft = {
+  engine: 'voxcpm2',
   mode: 'voice_design',
-  text: '欢迎来到 VoxCPM2 本地语音合成工作台。你可以自由体验音色设计、可控声音克隆、极致克隆与低延迟流式合成。',
+  text: '欢迎来到本地语音合成工作台。你可以自由切换 VoxCPM2 与 OmniVoice 双引擎，体验音色设计、声音克隆与多语种合成。',
   controlInstruction: '年轻女性，声音温柔清澈，语速适中，吐字清晰自然，富有亲和力',
+  omniInstruct: '女，青年，中音调',
+  omniAttrs: { gender: 'female', age: 'young adult', pitch: 'moderate pitch' },
+  language: '',
+  speed: 1.0,
+  durationTarget: '',
+  preprocessPrompt: true,
+  postprocessOutput: true,
   voiceId: 'preset-gentle-female',
   promptText: '',
   cfgValue: 2.0,
   inferenceTimesteps: 10,
+  omniSteps: 32,
   seed: '',
   randomSeed: true,
   format: 'wav',
   normalize: false,
   denoise: false,
+  omniDenoise: true,
   streaming: false,
 };
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('workbench');
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [omniOptions, setOmniOptions] = useState<OmniVoiceOptionsResponse | null>(null);
   const [builtinVoices, setBuiltinVoices] = useState<BuiltinVoice[]>([]);
   const [customVoices, setCustomVoices] = useState<CustomVoice[]>([]);
   const [openaiAliases, setOpenaiAliases] = useState<OpenAIVoiceAlias[]>([]);
@@ -85,6 +99,15 @@ export function App() {
     }
   }, []);
 
+  const loadOmniOptions = useCallback(async () => {
+    try {
+      const opts = await fetchOmniVoiceOptions();
+      setOmniOptions(opts);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   const loadVoices = useCallback(async () => {
     try {
       const res = await fetchVoices();
@@ -111,72 +134,109 @@ export function App() {
 
   useEffect(() => {
     loadStatus();
+    loadOmniOptions();
     loadVoices();
     loadHistory();
     const timer = window.setInterval(loadStatus, 5000);
     return () => window.clearInterval(timer);
-  }, [loadStatus, loadVoices, loadHistory]);
+  }, [loadStatus, loadOmniOptions, loadVoices, loadHistory]);
 
   const handleUseCustomVoice = (
     voice: CustomVoice,
-    mode: 'controllable_clone' | 'ultimate_clone',
+    mode: 'controllable_clone' | 'ultimate_clone' | 'voice_clone',
+    targetEngine?: EngineId,
   ) => {
+    const resolvedEngine: EngineId = targetEngine || (mode === 'voice_clone' ? 'omnivoice' : 'voxcpm2');
     setDraft((prev) => ({
       ...prev,
+      engine: resolvedEngine,
       mode,
       voiceId: voice.id,
       promptText: voice.prompt_text || prev.promptText,
       controlInstruction: mode === 'controllable_clone' ? '' : prev.controlInstruction,
+      omniInstruct: mode === 'voice_clone' ? '' : prev.omniInstruct,
+      omniAttrs: mode === 'voice_clone' ? {} : prev.omniAttrs,
     }));
     setActiveTab('workbench');
-    notify(`已载入自定义音色「${voice.name}」到工作台`, 'success');
+    notify(
+      `已载入自定义音色「${voice.name}」到 ${resolvedEngine === 'omnivoice' ? 'OmniVoice' : 'VoxCPM2'} 工作台`,
+      'success',
+    );
   };
 
-  const handleUseBuiltinVoice = (preset: BuiltinVoice) => {
-    setDraft((prev) => ({
-      ...prev,
-      mode: 'voice_design',
-      voiceId: preset.id,
-      controlInstruction: preset.description,
-      text: preset.sample_text || prev.text,
-    }));
+  const handleUseBuiltinVoice = (preset: BuiltinVoice, targetEngine?: EngineId) => {
+    setDraft((prev) => {
+      const eng = targetEngine || prev.engine;
+      return {
+        ...prev,
+        engine: eng,
+        mode: 'voice_design',
+        voiceId: preset.id,
+        controlInstruction: preset.description,
+        omniInstruct: preset.omnivoice_instruct || prev.omniInstruct,
+        omniAttrs: {},
+        language: eng === 'omnivoice' ? preset.omnivoice_language || '' : prev.language,
+        text: preset.sample_text || prev.text,
+      };
+    });
     setActiveTab('workbench');
     notify(`已应用预设音色「${preset.name}」`, 'success');
   };
 
   const handleRefillHistory = (item: HistoryItem) => {
-    const validModes: TTSMode[] = ['standard', 'voice_design', 'controllable_clone', 'ultimate_clone'];
-    const mode = validModes.includes(item.mode as TTSMode) ? (item.mode as TTSMode) : 'standard';
+    const eng: EngineId = item.engine === 'omnivoice' ? 'omnivoice' : 'voxcpm2';
+    const validModes: TTSMode[] = [
+      'standard',
+      'voice_design',
+      'controllable_clone',
+      'ultimate_clone',
+      'voice_clone',
+    ];
+    let mode = validModes.includes(item.mode as TTSMode) ? (item.mode as TTSMode) : 'standard';
+    if (eng === 'omnivoice' && (mode === 'controllable_clone' || mode === 'ultimate_clone')) {
+      mode = 'voice_clone';
+    }
     const validFormats: OutputFormat[] = ['wav', 'mp3', 'flac'];
     const format = validFormats.includes(item.format as OutputFormat) ? (item.format as OutputFormat) : 'wav';
 
     setDraft((prev) => ({
       ...prev,
+      engine: eng,
       mode,
       text: item.text,
-      controlInstruction: item.control_instruction || '',
+      controlInstruction: eng === 'voxcpm2' ? item.control_instruction || '' : prev.controlInstruction,
+      omniInstruct: eng === 'omnivoice' ? item.control_instruction || '' : prev.omniInstruct,
+      omniAttrs: {},
+      language: item.language || '',
+      speed: item.speed || 1.0,
       voiceId: item.voice_id || '',
       promptText: item.prompt_text || '',
       cfgValue: item.cfg_value,
-      inferenceTimesteps: item.inference_timesteps,
+      inferenceTimesteps: eng === 'voxcpm2' ? item.inference_timesteps : prev.inferenceTimesteps,
+      omniSteps: eng === 'omnivoice' ? item.inference_timesteps : prev.omniSteps,
       normalize: item.normalize,
-      denoise: item.denoise,
+      denoise: eng === 'voxcpm2' ? item.denoise : prev.denoise,
+      omniDenoise: eng === 'omnivoice' ? item.denoise : prev.omniDenoise,
       seed: item.seed != null ? String(item.seed) : '',
       randomSeed: item.seed == null,
       format,
     }));
     setActiveTab('workbench');
-    notify('已将历史记录参数回填到工作台', 'info');
+    notify(`已将 ${eng === 'omnivoice' ? 'OmniVoice' : 'VoxCPM2'} 历史记录参数回填到工作台`, 'info');
   };
 
   const handleSaveApiKey = () => {
     setApiKey(keyInput);
     setShowKeyModal(false);
     loadStatus();
+    loadOmniOptions();
     loadVoices();
     loadHistory();
     notify('API Key 设置已更新', 'success');
   };
+
+  const voxStatus = status?.engines?.voxcpm2;
+  const omniStatus = status?.engines?.omnivoice;
 
   const navItems: { id: ActiveTab; label: string; icon: React.ReactNode }[] = [
     { id: 'workbench', label: '语音合成', icon: <Mic2 className="h-4 w-4" /> },
@@ -192,17 +252,20 @@ export function App() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           {/* Brand */}
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-teal-600 text-white shadow-sm">
               <AudioWaveform className="h-5 w-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <h1 className="text-base font-bold tracking-tight text-slate-900">VoxCPM Studio</h1>
                 <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700">
                   VoxCPM2
                 </span>
+                <span className="rounded-md bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-teal-700">
+                  OmniVoice
+                </span>
               </div>
-              <p className="text-[11px] text-slate-500">本地 48kHz 语音合成与声音克隆工作台</p>
+              <p className="text-[11px] text-slate-500">双引擎本地语音合成、600+ 语种与声音克隆工作台</p>
             </div>
           </div>
 
@@ -228,33 +291,51 @@ export function App() {
             })}
           </nav>
 
-          {/* Status Pill */}
+          {/* Dual-Engine Status Pill */}
           <div className="flex items-center gap-2">
-            <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  status?.model_ready
-                    ? status.is_inferencing
-                      ? 'animate-pulse bg-amber-500'
-                      : 'bg-emerald-500'
-                    : status?.status === 'error'
-                      ? 'bg-rose-500'
-                      : 'animate-pulse bg-slate-400'
-                }`}
-              />
-              <span className="font-medium text-slate-700">
-                {status?.model_ready
-                  ? status.is_inferencing
-                    ? `推理中 (排队 ${status.queue_size})`
-                    : `${status.device.toUpperCase()} 就绪`
-                  : status?.status === 'loading'
-                    ? '模型加载中'
-                    : '连接服务中'}
-              </span>
-              {status?.model_ready && (
-                <span className="hidden font-mono text-[11px] text-slate-400 sm:inline">
-                  {status.sample_rate / 1000}kHz
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
+              {status?.is_inferencing ? (
+                <span className="inline-flex items-center gap-1.5 font-medium text-amber-700">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+                  {status.active_engine === 'omnivoice' ? 'OmniVoice' : 'VoxCPM2'} 推理中 (排队 {status.queue_size})
                 </span>
+              ) : (
+                <>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        voxStatus?.model_ready
+                          ? 'bg-emerald-500'
+                          : voxStatus?.status === 'loading'
+                            ? 'animate-pulse bg-amber-400'
+                            : voxStatus?.status === 'error'
+                              ? 'bg-rose-500'
+                              : 'bg-slate-300'
+                      }`}
+                    />
+                    <span className="font-medium text-slate-700">VoxCPM2</span>
+                  </span>
+                  <span className="text-slate-300">|</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        omniStatus?.model_ready
+                          ? 'bg-teal-500'
+                          : omniStatus?.status === 'loading'
+                            ? 'animate-pulse bg-amber-400'
+                            : omniStatus?.status === 'error'
+                              ? 'bg-rose-500'
+                              : 'bg-slate-300'
+                      }`}
+                    />
+                    <span className="font-medium text-slate-700">OmniVoice</span>
+                  </span>
+                  {status?.model_ready && (
+                    <span className="hidden font-mono text-[11px] uppercase text-slate-400 sm:inline">
+                      {status.device}
+                    </span>
+                  )}
+                </>
               )}
             </div>
 
@@ -290,10 +371,12 @@ export function App() {
         {activeTab === 'workbench' && (
           <WorkbenchTab
             status={status}
+            omniOptions={omniOptions}
             builtinVoices={builtinVoices}
             customVoices={customVoices}
             draft={draft}
             setDraft={setDraft}
+            onStatusUpdated={loadStatus}
             onHistoryUpdated={() => {
               loadHistory();
               loadStatus();
@@ -332,6 +415,7 @@ export function App() {
             builtinVoices={builtinVoices}
             customVoices={customVoices}
             openaiAliases={openaiAliases}
+            onStatusUpdated={loadStatus}
             onNotify={notify}
           />
         )}

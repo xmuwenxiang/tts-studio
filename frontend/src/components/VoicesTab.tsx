@@ -11,7 +11,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { createVoice, deleteVoice, transcribeAudio } from '../api';
-import type { BuiltinVoice, CustomVoice, SystemStatus } from '../types';
+import type { BuiltinVoice, CustomVoice, EngineId, SystemStatus } from '../types';
 import { AudioRecorder } from './AudioRecorder';
 
 interface VoicesTabProps {
@@ -19,8 +19,12 @@ interface VoicesTabProps {
   builtinVoices: BuiltinVoice[];
   customVoices: CustomVoice[];
   onRefresh: () => void;
-  onUseCustomVoice: (voice: CustomVoice, mode: 'controllable_clone' | 'ultimate_clone') => void;
-  onUseBuiltinVoice: (voice: BuiltinVoice) => void;
+  onUseCustomVoice: (
+    voice: CustomVoice,
+    mode: 'controllable_clone' | 'ultimate_clone' | 'voice_clone',
+    engine?: EngineId,
+  ) => void;
+  onUseBuiltinVoice: (voice: BuiltinVoice, engine?: EngineId) => void;
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -98,7 +102,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       setPreviewUrl(null);
       onRefresh();
-      onNotify('自定义音色已保存到音色库', 'success');
+      onNotify('自定义音色已保存到音色库（VoxCPM2 & OmniVoice 通用）', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '创建音色失败', 'error');
     } finally {
@@ -128,7 +132,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-800">新建自定义克隆音色</h2>
-              <p className="text-xs text-slate-400">上传 3~15 秒清晰人声或直接麦克风录音</p>
+              <p className="text-xs text-slate-400">上传 3~10 秒清晰人声，VoxCPM2 / OmniVoice 双引擎通用</p>
             </div>
           </div>
 
@@ -199,7 +203,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
 
             <div>
               <div className="mb-1 flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-700">参考音频文本（极致克隆用，可选）</label>
+                <label className="text-xs font-medium text-slate-700">参考音频文本（克隆推荐填写）</label>
                 {status?.asr_available && (
                   <button
                     type="button"
@@ -216,7 +220,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
                 rows={2}
                 value={promptText}
                 onChange={(e) => setPromptText(e.target.value)}
-                placeholder="填写参考音频里说的内容，后续可直接用于极致克隆与 OpenAI API 调用..."
+                placeholder="填写参考音频里说的内容，供 VoxCPM2 极致克隆与 OmniVoice 零样本克隆直接使用..."
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
               />
             </div>
@@ -264,7 +268,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
               <UserCheck className="h-4 w-4 text-indigo-600" />
               自定义克隆音色 ({customVoices.length})
             </h2>
-            <span className="text-xs text-slate-400">支持 API 直接通过 voice_id 调用</span>
+            <span className="text-xs text-slate-400">支持双引擎与 OpenAI API 直接通过 voice_id 调用</span>
           </div>
 
           {customVoices.length === 0 ? (
@@ -317,22 +321,30 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
                     <audio src={v.audio_url} controls preload="none" className="mt-3 h-8 w-full" />
                   </div>
 
-                  <div className="mt-3 flex gap-2 border-t border-slate-100 pt-3">
+                  <div className="mt-3 grid grid-cols-3 gap-1.5 border-t border-slate-100 pt-3">
                     <button
                       type="button"
-                      onClick={() => onUseCustomVoice(v, 'controllable_clone')}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
+                      onClick={() => onUseCustomVoice(v, 'controllable_clone', 'voxcpm2')}
+                      className="flex items-center justify-center gap-0.5 rounded-lg bg-indigo-50 px-2 py-1.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100"
                     >
                       可控克隆
-                      <ArrowRight className="h-3.5 w-3.5" />
+                      <ArrowRight className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
-                      onClick={() => onUseCustomVoice(v, 'ultimate_clone')}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+                      onClick={() => onUseCustomVoice(v, 'ultimate_clone', 'voxcpm2')}
+                      className="flex items-center justify-center gap-0.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50"
                     >
                       极致克隆
-                      <ArrowRight className="h-3.5 w-3.5" />
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUseCustomVoice(v, 'voice_clone', 'omnivoice')}
+                      className="flex items-center justify-center gap-0.5 rounded-lg bg-teal-50 px-2 py-1.5 text-[11px] font-medium text-teal-700 transition hover:bg-teal-100"
+                    >
+                      OmniVoice
+                      <ArrowRight className="h-3 w-3" />
                     </button>
                   </div>
                 </div>
@@ -348,7 +360,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
               <Sparkles className="h-4 w-4 text-indigo-600" />
               内置音色设计预设 ({builtinVoices.length})
             </h2>
-            <span className="text-xs text-slate-400">无需参考音频，直接通过自然语言指令生成</span>
+            <span className="text-xs text-slate-400">同时适配 VoxCPM2 自然语言与 OmniVoice 属性指令</span>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -366,6 +378,11 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
                   </div>
                   <p className="mt-0.5 font-mono text-[11px] text-slate-400">{preset.id}</p>
                   <p className="mt-2 text-xs leading-relaxed text-slate-600">{preset.description}</p>
+                  {preset.omnivoice_instruct && (
+                    <p className="mt-1.5 rounded bg-teal-50/70 px-2 py-1 font-mono text-[11px] text-teal-700">
+                      OmniVoice: {preset.omnivoice_instruct}
+                    </p>
+                  )}
                   <div className="mt-2 flex flex-wrap gap-1">
                     {preset.tags.map((t) => (
                       <span key={t} className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
@@ -375,14 +392,26 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => onUseBuiltinVoice(preset)}
-                  className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
-                >
-                  带入工作台使用
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onUseBuiltinVoice(preset, 'voxcpm2')}
+                    className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
+                  >
+                    VoxCPM2
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                  {preset.omnivoice_instruct && (
+                    <button
+                      type="button"
+                      onClick={() => onUseBuiltinVoice(preset, 'omnivoice')}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-teal-200 bg-teal-50/70 px-2.5 py-1.5 text-xs font-medium text-teal-700 transition hover:bg-teal-100"
+                    >
+                      OmniVoice
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

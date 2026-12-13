@@ -1,13 +1,11 @@
-"""FastAPI application for VoxCPM Studio (OpenAI-compatible + Native REST/Streaming + Web UI)."""
+"""FastAPI application for VoxCPM & OmniVoice Studio (OpenAI-compatible + Native REST/Streaming + Web UI)."""
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import secrets
 import sys
-import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -29,7 +27,16 @@ from .audio_utils import (
 from .config import settings
 from .database import db
 from .engine import engine
-from .presets import BUILTIN_VOICES, OPENAI_VOICE_ALIASES, get_builtin_voice
+from .presets import (
+    BUILTIN_VOICES,
+    OMNIVOICE_ATTRIBUTE_CATEGORIES,
+    OMNIVOICE_COMMON_LANGUAGES,
+    OMNIVOICE_NONVERBAL_TAGS,
+    OPENAI_OMNIVOICE_ALIASES,
+    OPENAI_VOICE_ALIASES,
+    get_builtin_voice,
+    get_omnivoice_all_languages,
+)
 from .schemas import OpenAISpeechRequest, TTSGenerateJSONRequest
 
 logging.basicConfig(
@@ -43,17 +50,17 @@ logger = logging.getLogger("voxcpm_studio.api")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.ensure_dirs()
-    logger.info("Starting VoxCPM Studio server ...")
+    logger.info("Starting VoxCPM & OmniVoice Studio server ...")
     await engine.load()
     yield
-    logger.info("Shutting down VoxCPM Studio server ...")
+    logger.info("Shutting down Studio server ...")
     engine.shutdown()
 
 
 app = FastAPI(
-    title="VoxCPM Studio API",
-    description="OpenBMB/VoxCPM2 本地语音合成工作台与 OpenAI 兼容 API 服务",
-    version="1.0.0",
+    title="VoxCPM & OmniVoice Studio API",
+    description="OpenBMB/VoxCPM2 + k2-fsa/OmniVoice 双引擎本地语音合成工作台与 OpenAI 兼容 API 服务",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -85,7 +92,7 @@ def verify_api_key(authorization: Optional[str] = Header(default=None)) -> None:
 # ---------- Helpers ----------
 
 
-def _parse_bool(value: Any, default: bool = False) -> bool:
+def _parse_bool(value: Any, default: Optional[bool] = False) -> Optional[bool]:
     if value is None:
         return default
     if isinstance(value, bool):
@@ -93,8 +100,10 @@ def _parse_bool(value: Any, default: bool = False) -> bool:
     s = str(value).strip().lower()
     if s in {"1", "true", "yes", "on"}:
         return True
-    if s in {"0", "false", "no", "off", ""}:
+    if s in {"0", "false", "no", "off"}:
         return False
+    if s == "":
+        return default
     return default
 
 
@@ -105,6 +114,15 @@ def _parse_optional_int(value: Any) -> Optional[int]:
         return int(value)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"无效的整数参数: {value}") from exc
+
+
+def _parse_optional_float(value: Any) -> Optional[float]:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的浮点参数: {value}") from exc
 
 
 def _parse_tags(raw_tags: Optional[str]) -> List[str]:
@@ -121,6 +139,13 @@ def _parse_tags(raw_tags: Optional[str]) -> List[str]:
     return [t.strip() for t in raw.replace("，", ",").split(",") if t.strip()]
 
 
+def _resolve_engine_from_model_name(model_name: Optional[str]) -> str:
+    raw = (model_name or "voxcpm2").strip().lower()
+    if raw in {"omnivoice", "k2-fsa/omnivoice", "omni-voice"}:
+        return "omnivoice"
+    return "voxcpm2"
+
+
 async def _parse_tts_request(
     request: Request,
 ) -> Tuple[Dict[str, Any], Optional[Path]]:
@@ -133,17 +158,25 @@ async def _parse_tts_request(
 
     if "multipart/form-data" in content_type:
         form = await request.form()
+        engine_id = str(form.get("engine") or "voxcpm2").strip().lower()
         mode = str(form.get("mode") or "standard").strip()
         text = str(form.get("text") or "").strip()
         control_instruction = str(
             form.get("control_instruction") or form.get("instruct") or ""
         ).strip()
         voice_id = str(form.get("voice_id") or "").strip() or None
-        prompt_text = str(form.get("prompt_text") or "").strip()
-        cfg_value = float(form.get("cfg_value") or 2.0)
-        inference_timesteps = int(form.get("inference_timesteps") or 10)
-        normalize = _parse_bool(form.get("normalize"), False)
-        denoise = _parse_bool(form.get("denoise"), False)
+        prompt_text = str(form.get("prompt_text") or form.get("ref_text") or "").strip()
+        cfg_value = float(form.get("cfg_value") or form.get("guidance_scale") or 2.0)
+        steps_raw = form.get("inference_timesteps") or form.get("num_step")
+        inference_timesteps = _parse_optional_int(steps_raw)
+        language = str(form.get("language") or "").strip() or None
+        speed = float(form.get("speed") or 1.0)
+        duration = _parse_optional_float(form.get("duration"))
+        t_shift = float(form.get("t_shift") or 0.1)
+        preprocess_prompt = bool(_parse_bool(form.get("preprocess_prompt"), True))
+        postprocess_output = bool(_parse_bool(form.get("postprocess_output"), True))
+        normalize = bool(_parse_bool(form.get("normalize"), False))
+        denoise = _parse_bool(form.get("denoise"), None)
         seed = _parse_optional_int(form.get("seed"))
         fmt = str(form.get("format") or "wav").strip().lower()
 
@@ -160,6 +193,7 @@ async def _parse_tts_request(
                 )
 
         params = {
+            "engine": engine_id,
             "mode": mode,
             "text": text,
             "control_instruction": control_instruction,
@@ -167,6 +201,12 @@ async def _parse_tts_request(
             "prompt_text": prompt_text,
             "cfg_value": cfg_value,
             "inference_timesteps": inference_timesteps,
+            "language": language,
+            "speed": speed,
+            "duration": duration,
+            "t_shift": t_shift,
+            "preprocess_prompt": preprocess_prompt,
+            "postprocess_output": postprocess_output,
             "normalize": normalize,
             "denoise": denoise,
             "seed": seed,
@@ -183,13 +223,20 @@ async def _parse_tts_request(
     parsed = TTSGenerateJSONRequest.model_validate(payload)
     control = parsed.control_instruction or parsed.instruct or ""
     params = {
+        "engine": parsed.engine,
         "mode": parsed.mode,
         "text": parsed.text.strip(),
         "control_instruction": control.strip(),
         "voice_id": parsed.voice_id.strip() if parsed.voice_id else None,
         "prompt_text": (parsed.prompt_text or "").strip(),
         "cfg_value": parsed.cfg_value,
-        "inference_timesteps": parsed.inference_timesteps,
+        "inference_timesteps": parsed.inference_timesteps or parsed.num_step,
+        "language": (parsed.language or "").strip() or None,
+        "speed": parsed.speed,
+        "duration": parsed.duration,
+        "t_shift": parsed.t_shift,
+        "preprocess_prompt": parsed.preprocess_prompt,
+        "postprocess_output": parsed.postprocess_output,
         "normalize": parsed.normalize,
         "denoise": parsed.denoise,
         "seed": parsed.seed,
@@ -202,18 +249,20 @@ def _resolve_generation_inputs(
     params: Dict[str, Any],
     uploaded_wav_path: Optional[Path],
 ) -> Dict[str, Any]:
-    """Validate and resolve mode-specific VoxCPM2 inference inputs."""
+    """Validate and resolve engine- and mode-specific inference inputs."""
+    engine_id = (params.get("engine") or "voxcpm2").strip().lower()
+    if engine_id not in {"voxcpm2", "omnivoice"}:
+        raise HTTPException(status_code=400, detail=f"不支持的推理引擎: {engine_id}")
+
     mode = params["mode"]
     text = params["text"]
     if not text:
         raise HTTPException(status_code=400, detail="合成文本不能为空")
 
-    if mode not in {"standard", "voice_design", "controllable_clone", "ultimate_clone"}:
-        raise HTTPException(status_code=400, detail=f"不支持的合成模式: {mode}")
-
     voice_id = params.get("voice_id")
     control_instruction = params.get("control_instruction", "")
     prompt_text = params.get("prompt_text", "")
+    language = params.get("language") or None
 
     voice_name = ""
     reference_wav_path: Optional[str] = None
@@ -237,8 +286,85 @@ def _resolve_generation_inputs(
             prompt_text = custom_voice["prompt_text"]
     elif builtin_voice is not None:
         voice_name = builtin_voice["name"]
-    elif voice_id and voice_id in OPENAI_VOICE_ALIASES:
+    elif voice_id and voice_id.lower() in OPENAI_VOICE_ALIASES:
         voice_name = f"OpenAI ({voice_id})"
+
+    # ---------- OmniVoice Mode Resolution ----------
+    if engine_id == "omnivoice":
+        # Normalize clone mode aliases
+        if mode in {"controllable_clone", "ultimate_clone"}:
+            mode = "voice_clone"
+
+        if mode not in {"standard", "voice_design", "voice_clone"}:
+            raise HTTPException(status_code=400, detail=f"OmniVoice 不支持的合成模式: {mode}")
+
+        if mode == "standard":
+            effective_control = None
+            reference_wav_path = None
+            prompt_wav_path = None
+            effective_prompt_text = None
+            voice_name = voice_name or "OmniVoice 自动音色"
+
+        elif mode == "voice_design":
+            if not control_instruction:
+                if builtin_voice:
+                    control_instruction = builtin_voice.get("omnivoice_instruct") or ""
+                    if not language and builtin_voice.get("omnivoice_language"):
+                        language = builtin_voice["omnivoice_language"]
+                elif voice_id and voice_id.lower() in OPENAI_OMNIVOICE_ALIASES:
+                    control_instruction = OPENAI_OMNIVOICE_ALIASES[voice_id.lower()]
+            if not control_instruction:
+                raise HTTPException(
+                    status_code=400,
+                    detail="OmniVoice 音色设计模式请选择至少一项音色属性（如性别、年龄、音调、口音或方言）",
+                )
+            effective_control = control_instruction
+            reference_wav_path = None
+            prompt_wav_path = None
+            effective_prompt_text = None
+            voice_name = voice_name or "OmniVoice 音色设计"
+
+        elif mode == "voice_clone":
+            if not reference_wav_path:
+                raise HTTPException(status_code=400, detail="声音克隆模式需要上传参考音频或选择自定义音色")
+            # Optional instruct allowed in OmniVoice clone mode
+            effective_control = control_instruction or None
+            effective_prompt_text = prompt_text or None
+            prompt_wav_path = reference_wav_path
+
+        default_steps = 32
+        default_denoise = True
+        eff_steps = params.get("inference_timesteps") or default_steps
+        eff_denoise = default_denoise if params.get("denoise") is None else bool(params["denoise"])
+
+        return {
+            "engine": engine_id,
+            "mode": mode,
+            "text": text,
+            "voice_id": voice_id or "",
+            "voice_name": voice_name,
+            "control_instruction": effective_control or "",
+            "prompt_text": effective_prompt_text or "",
+            "language": language or "",
+            "speed": float(params.get("speed") or 1.0),
+            "duration": params.get("duration"),
+            "t_shift": float(params.get("t_shift") or 0.1),
+            "preprocess_prompt": bool(params.get("preprocess_prompt", True)),
+            "postprocess_output": bool(params.get("postprocess_output", True)),
+            "inference_timesteps": int(eff_steps),
+            "denoise": eff_denoise,
+            "reference_wav_path": reference_wav_path,
+            "prompt_wav_path": prompt_wav_path,
+            "effective_control": effective_control,
+            "effective_prompt_text": effective_prompt_text,
+        }
+
+    # ---------- VoxCPM2 Mode Resolution ----------
+    if mode == "voice_clone":
+        mode = "ultimate_clone" if prompt_text else "controllable_clone"
+
+    if mode not in {"standard", "voice_design", "controllable_clone", "ultimate_clone"}:
+        raise HTTPException(status_code=400, detail=f"VoxCPM2 不支持的合成模式: {mode}")
 
     if mode == "standard":
         effective_control = None
@@ -251,10 +377,13 @@ def _resolve_generation_inputs(
         if not control_instruction:
             if builtin_voice:
                 control_instruction = builtin_voice["description"]
-            elif voice_id and voice_id in OPENAI_VOICE_ALIASES:
-                control_instruction = OPENAI_VOICE_ALIASES[voice_id]
+            elif voice_id and voice_id.lower() in OPENAI_VOICE_ALIASES:
+                control_instruction = OPENAI_VOICE_ALIASES[voice_id.lower()]
         if not control_instruction:
-            raise HTTPException(status_code=400, detail="音色设计模式需要提供音色描述 (control_instruction) 或选择内置音色预设")
+            raise HTTPException(
+                status_code=400,
+                detail="音色设计模式需要提供音色描述 (control_instruction) 或选择内置音色预设",
+            )
         effective_control = control_instruction
         reference_wav_path = None
         prompt_wav_path = None
@@ -273,19 +402,29 @@ def _resolve_generation_inputs(
             raise HTTPException(status_code=400, detail="极致克隆模式需要上传参考音频或选择自定义音色")
         if not prompt_text:
             raise HTTPException(status_code=400, detail="极致克隆模式需要提供参考音频文本 (prompt_text)")
-        # Per VoxCPM2 official best practice: pass both prompt_wav_path+prompt_text AND reference_wav_path
         prompt_wav_path = reference_wav_path
         effective_prompt_text = prompt_text
-        # Ultimate clone disables control_instruction per official VoxCPM2 spec
         effective_control = None
 
+    eff_steps = params.get("inference_timesteps") or 10
+    eff_denoise = False if params.get("denoise") is None else bool(params["denoise"])
+
     return {
+        "engine": engine_id,
         "mode": mode,
         "text": text,
         "voice_id": voice_id or "",
         "voice_name": voice_name,
         "control_instruction": effective_control or "",
         "prompt_text": effective_prompt_text or "",
+        "language": "",
+        "speed": 1.0,
+        "duration": None,
+        "t_shift": 0.1,
+        "preprocess_prompt": True,
+        "postprocess_output": True,
+        "inference_timesteps": int(eff_steps),
+        "denoise": eff_denoise,
         "reference_wav_path": reference_wav_path,
         "prompt_wav_path": prompt_wav_path,
         "effective_control": effective_control,
@@ -301,7 +440,7 @@ def _cleanup_file(path: Optional[Path]) -> None:
             pass
 
 
-# ---------- System & Health Endpoints ----------
+# ---------- System, Health & Engine Management Endpoints ----------
 
 
 @app.get("/api/health", tags=["System"])
@@ -312,12 +451,54 @@ async def health_check() -> Dict[str, Any]:
         "model_ready": st["model_ready"],
         "device": st["device"],
         "sample_rate": st["sample_rate"],
+        "engines": {
+            k: {
+                "ready": v["model_ready"],
+                "status": v["status"],
+                "device": v["device"],
+                "sample_rate": v["sample_rate"],
+            }
+            for k, v in st["engines"].items()
+        },
     }
 
 
 @app.get("/api/system/status", tags=["System"], dependencies=[Depends(verify_api_key)])
 async def system_status() -> Dict[str, Any]:
     return engine.get_status()
+
+
+@app.get("/api/engines/omnivoice/options", tags=["Engines"], dependencies=[Depends(verify_api_key)])
+async def omnivoice_options() -> Dict[str, Any]:
+    """Return structured voice design categories, non-verbal tags, and 600+ languages for OmniVoice."""
+    return {
+        "categories": OMNIVOICE_ATTRIBUTE_CATEGORIES,
+        "nonverbal_tags": OMNIVOICE_NONVERBAL_TAGS,
+        "common_languages": OMNIVOICE_COMMON_LANGUAGES,
+        "all_languages": get_omnivoice_all_languages(),
+    }
+
+
+@app.post("/api/engines/{engine_id}/load", tags=["Engines"], dependencies=[Depends(verify_api_key)])
+async def load_engine_endpoint(engine_id: str) -> Dict[str, Any]:
+    try:
+        return await engine.load_engine(engine_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to load engine %s: %s", engine_id, exc)
+        raise HTTPException(status_code=500, detail=f"加载引擎失败: {exc}") from exc
+
+
+@app.post("/api/engines/{engine_id}/unload", tags=["Engines"], dependencies=[Depends(verify_api_key)])
+async def unload_engine_endpoint(engine_id: str) -> Dict[str, Any]:
+    try:
+        return await engine.unload_engine(engine_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to unload engine %s: %s", engine_id, exc)
+        raise HTTPException(status_code=500, detail=f"卸载引擎失败: {exc}") from exc
 
 
 # ---------- OpenAI Compatible Endpoints ----------
@@ -327,6 +508,8 @@ async def system_status() -> Dict[str, Any]:
 async def openai_list_models() -> Dict[str, Any]:
     created = int(time.time())
     st = engine.get_status()
+    vox = st["engines"]["voxcpm2"]
+    omni = st["engines"]["omnivoice"]
     return {
         "object": "list",
         "data": [
@@ -336,10 +519,11 @@ async def openai_list_models() -> Dict[str, Any]:
                 "created": created,
                 "owned_by": "OpenBMB",
                 "metadata": {
-                    "architecture": st["architecture"],
-                    "device": st["device"],
-                    "sample_rate": st["sample_rate"],
-                    "ready": st["model_ready"],
+                    "architecture": vox["architecture"],
+                    "device": vox["device"],
+                    "sample_rate": vox["sample_rate"],
+                    "ready": vox["model_ready"],
+                    "supports_streaming": True,
                 },
             },
             {
@@ -347,6 +531,25 @@ async def openai_list_models() -> Dict[str, Any]:
                 "object": "model",
                 "created": created,
                 "owned_by": "OpenBMB",
+            },
+            {
+                "id": "omnivoice",
+                "object": "model",
+                "created": created,
+                "owned_by": "k2-fsa",
+                "metadata": {
+                    "architecture": omni["architecture"],
+                    "device": omni["device"],
+                    "sample_rate": omni["sample_rate"],
+                    "ready": omni["model_ready"],
+                    "languages": "600+",
+                },
+            },
+            {
+                "id": "k2-fsa/OmniVoice",
+                "object": "model",
+                "created": created,
+                "owned_by": "k2-fsa",
             },
             {
                 "id": "tts-1",
@@ -366,8 +569,13 @@ async def openai_list_models() -> Dict[str, Any]:
 
 @app.post("/v1/audio/speech", tags=["OpenAI Compatible"], dependencies=[Depends(verify_api_key)])
 async def openai_audio_speech(req: OpenAISpeechRequest):
-    if engine.status != "ready":
-        raise HTTPException(status_code=503, detail=f"Model not ready (status={engine.status})")
+    engine_id = _resolve_engine_from_model_name(req.model)
+    backend = engine.get_backend(engine_id)
+    if backend.status != "ready" and not backend.has_local_weights():
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model '{engine_id}' not ready (status={backend.status})",
+        )
 
     text = req.input.strip()
     if not text:
@@ -375,56 +583,87 @@ async def openai_audio_speech(req: OpenAISpeechRequest):
 
     instruct = (req.instruct or req.control or "").strip()
     voice_key = (req.voice or "alloy").strip()
+    cfg_val = req.guidance_scale if req.guidance_scale is not None else req.cfg_value
+    steps = req.num_step if req.num_step is not None else req.inference_timesteps
 
     reference_wav_path: Optional[str] = None
     prompt_wav_path: Optional[str] = None
     prompt_text: Optional[str] = None
     effective_control: Optional[str] = None
+    effective_language = req.language
 
     custom_voice = db.get_voice(voice_key)
     builtin_voice = get_builtin_voice(voice_key) if not custom_voice else None
 
-    if custom_voice is not None:
-        wav_file = settings.VOICES_DIR / custom_voice["audio_filename"]
-        if not wav_file.exists():
-            raise HTTPException(status_code=404, detail=f"Custom voice audio missing: {voice_key}")
-        reference_wav_path = str(wav_file)
-        if instruct:
-            # Controllable clone with style instruction
-            effective_control = instruct
-        elif custom_voice.get("prompt_text"):
-            # Ultimate clone using stored transcript
-            prompt_wav_path = reference_wav_path
-            prompt_text = custom_voice["prompt_text"]
-    elif builtin_voice is not None:
-        desc = builtin_voice["description"]
-        effective_control = f"{desc}，{instruct}" if instruct else desc
-    elif voice_key.lower() in OPENAI_VOICE_ALIASES:
-        desc = OPENAI_VOICE_ALIASES[voice_key.lower()]
-        effective_control = f"{desc}. {instruct}" if instruct else desc
-    elif voice_key.lower() in {"default", "standard", ""}:
-        effective_control = instruct or None
+    if engine_id == "omnivoice":
+        if custom_voice is not None:
+            wav_file = settings.VOICES_DIR / custom_voice["audio_filename"]
+            if not wav_file.exists():
+                raise HTTPException(status_code=404, detail=f"Custom voice audio missing: {voice_key}")
+            reference_wav_path = str(wav_file)
+            prompt_text = custom_voice.get("prompt_text") or None
+            effective_control = instruct or None
+        elif builtin_voice is not None:
+            effective_control = instruct or builtin_voice.get("omnivoice_instruct") or None
+            if not effective_language and builtin_voice.get("omnivoice_language"):
+                effective_language = builtin_voice["omnivoice_language"]
+        elif voice_key.lower() in OPENAI_OMNIVOICE_ALIASES:
+            effective_control = instruct or OPENAI_OMNIVOICE_ALIASES[voice_key.lower()]
+        elif voice_key.lower() in {"default", "standard", "auto", ""}:
+            effective_control = instruct or None
+        else:
+            effective_control = instruct or voice_key
     else:
-        # Allow passing a natural language voice description directly as `voice`
-        effective_control = f"{voice_key}, {instruct}" if instruct else voice_key
+        if custom_voice is not None:
+            wav_file = settings.VOICES_DIR / custom_voice["audio_filename"]
+            if not wav_file.exists():
+                raise HTTPException(status_code=404, detail=f"Custom voice audio missing: {voice_key}")
+            reference_wav_path = str(wav_file)
+            if instruct:
+                effective_control = instruct
+            elif custom_voice.get("prompt_text"):
+                prompt_wav_path = reference_wav_path
+                prompt_text = custom_voice["prompt_text"]
+        elif builtin_voice is not None:
+            desc = builtin_voice["description"]
+            effective_control = f"{desc}，{instruct}" if instruct else desc
+        elif voice_key.lower() in OPENAI_VOICE_ALIASES:
+            desc = OPENAI_VOICE_ALIASES[voice_key.lower()]
+            effective_control = f"{desc}. {instruct}" if instruct else desc
+        elif voice_key.lower() in {"default", "standard", ""}:
+            effective_control = instruct or None
+        else:
+            effective_control = f"{voice_key}, {instruct}" if instruct else voice_key
+
+    # Native speed for OmniVoice vs ffmpeg post-speed for VoxCPM2
+    omni_speed = max(0.5, min(2.0, float(req.speed))) if engine_id == "omnivoice" else 1.0
+    encode_speed = 1.0 if engine_id == "omnivoice" else req.speed
 
     if req.stream:
         stream_fmt = "pcm" if req.response_format == "pcm" else "wav"
+        sr = engine.get_sample_rate(engine_id)
 
         async def _audio_stream() -> AsyncIterator[bytes]:
             if stream_fmt == "wav":
-                yield make_streaming_wav_header(sample_rate=engine.sample_rate)
+                yield make_streaming_wav_header(sample_rate=sr)
             async for chunk in engine.generate_streaming(
+                engine_id=engine_id,
                 text=text,
                 control_instruction=effective_control,
                 reference_wav_path=reference_wav_path,
                 prompt_wav_path=prompt_wav_path,
                 prompt_text=prompt_text,
-                cfg_value=req.cfg_value,
-                inference_timesteps=req.inference_timesteps,
+                cfg_value=cfg_val,
+                inference_timesteps=steps,
                 normalize=req.normalize,
                 denoise=req.denoise,
                 seed=req.seed,
+                language=effective_language,
+                speed=omni_speed,
+                duration=req.duration,
+                t_shift=req.t_shift,
+                preprocess_prompt=req.preprocess_prompt,
+                postprocess_output=req.postprocess_output,
             ):
                 yield float32_to_pcm16_bytes(chunk)
 
@@ -432,36 +671,51 @@ async def openai_audio_speech(req: OpenAISpeechRequest):
             _audio_stream(),
             media_type=get_mime_type(stream_fmt),
             headers={
-                "X-Sample-Rate": str(engine.sample_rate),
+                "X-Engine": engine_id,
+                "X-Sample-Rate": str(sr),
                 "X-Audio-Channels": "1",
                 "X-Audio-Format": stream_fmt,
             },
         )
 
-    result = await engine.generate(
-        text=text,
-        control_instruction=effective_control,
-        reference_wav_path=reference_wav_path,
-        prompt_wav_path=prompt_wav_path,
-        prompt_text=prompt_text,
-        cfg_value=req.cfg_value,
-        inference_timesteps=req.inference_timesteps,
-        normalize=req.normalize,
-        denoise=req.denoise,
-        seed=req.seed,
-    )
+    try:
+        result = await engine.generate(
+            engine_id=engine_id,
+            text=text,
+            control_instruction=effective_control,
+            reference_wav_path=reference_wav_path,
+            prompt_wav_path=prompt_wav_path,
+            prompt_text=prompt_text,
+            cfg_value=cfg_val,
+            inference_timesteps=steps,
+            normalize=req.normalize,
+            denoise=req.denoise,
+            seed=req.seed,
+            language=effective_language,
+            speed=omni_speed,
+            duration=req.duration,
+            t_shift=req.t_shift,
+            preprocess_prompt=req.preprocess_prompt,
+            postprocess_output=req.postprocess_output,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("OpenAI /v1/audio/speech failed (%s): %s", engine_id, exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     audio_bytes = encode_audio_bytes(
         result.wav,
         result.sample_rate,
         fmt=req.response_format,
-        speed=req.speed,
+        speed=encode_speed,
     )
     return Response(
         content=audio_bytes,
         media_type=get_mime_type(req.response_format),
         headers={
             "Content-Disposition": f'inline; filename="speech.{req.response_format}"',
+            "X-Engine": result.engine,
             "X-Sample-Rate": str(result.sample_rate),
             "X-Audio-Duration": f"{result.duration:.3f}",
             "X-Inference-Time": f"{result.inference_time:.3f}",
@@ -471,33 +725,50 @@ async def openai_audio_speech(req: OpenAISpeechRequest):
     )
 
 
-# ---------- Native VoxCPM TTS & Streaming Endpoints ----------
+# ---------- Native Multi-Engine TTS & Streaming Endpoints ----------
 
 
 @app.post("/api/tts/generate", tags=["TTS"], dependencies=[Depends(verify_api_key)])
 async def tts_generate(request: Request) -> Dict[str, Any]:
-    if engine.status != "ready":
-        raise HTTPException(status_code=503, detail=f"模型尚未就绪 (当前状态: {engine.status})")
-
     params, temp_wav_path = await _parse_tts_request(request)
     try:
         resolved = _resolve_generation_inputs(params, temp_wav_path)
+        engine_id = resolved["engine"]
+        backend = engine.get_backend(engine_id)
+        if backend.status != "ready" and not backend.has_local_weights():
+            raise HTTPException(
+                status_code=503,
+                detail=f"引擎 {backend.label} 尚未就绪 (当前状态: {backend.status})",
+            )
+
         fmt = params["format"]
         if fmt not in {"wav", "mp3", "flac"}:
             raise HTTPException(status_code=400, detail="输出格式仅支持 wav / mp3 / flac")
 
-        result = await engine.generate(
-            text=resolved["text"],
-            control_instruction=resolved["effective_control"],
-            reference_wav_path=resolved["reference_wav_path"],
-            prompt_wav_path=resolved["prompt_wav_path"],
-            prompt_text=resolved["effective_prompt_text"],
-            cfg_value=params["cfg_value"],
-            inference_timesteps=params["inference_timesteps"],
-            normalize=params["normalize"],
-            denoise=params["denoise"],
-            seed=params["seed"],
-        )
+        try:
+            result = await engine.generate(
+                engine_id=engine_id,
+                text=resolved["text"],
+                control_instruction=resolved["effective_control"],
+                reference_wav_path=resolved["reference_wav_path"],
+                prompt_wav_path=resolved["prompt_wav_path"],
+                prompt_text=resolved["effective_prompt_text"],
+                cfg_value=params["cfg_value"],
+                inference_timesteps=resolved["inference_timesteps"],
+                normalize=params["normalize"],
+                denoise=resolved["denoise"],
+                seed=params["seed"],
+                language=resolved["language"] or None,
+                speed=resolved["speed"],
+                duration=resolved["duration"],
+                t_shift=resolved["t_shift"],
+                preprocess_prompt=resolved["preprocess_prompt"],
+                postprocess_output=resolved["postprocess_output"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         audio_bytes = encode_audio_bytes(result.wav, result.sample_rate, fmt=fmt)
         item_id = uuid.uuid4().hex[:16]
@@ -505,18 +776,27 @@ async def tts_generate(request: Request) -> Dict[str, Any]:
         out_path = settings.OUTPUTS_DIR / audio_filename
         out_path.write_bytes(audio_bytes)
 
+        eff_denoise_saved = (
+            bool(resolved["denoise"])
+            if engine_id == "omnivoice"
+            else bool(resolved["denoise"] and engine.denoiser_available)
+        )
+
         record = db.create_history(
             item_id=item_id,
+            engine=engine_id,
             mode=resolved["mode"],
             text=resolved["text"],
             control_instruction=resolved["control_instruction"],
             voice_id=resolved["voice_id"],
             voice_name=resolved["voice_name"],
-            prompt_text=resolved["prompt_text"],
+            prompt_text=result.resolved_prompt_text or resolved["prompt_text"],
+            language=resolved["language"],
+            speed=resolved["speed"],
             cfg_value=params["cfg_value"],
-            inference_timesteps=params["inference_timesteps"],
+            inference_timesteps=resolved["inference_timesteps"],
             normalize=params["normalize"],
-            denoise=bool(params["denoise"] and engine.denoiser_available),
+            denoise=eff_denoise_saved,
             seed=result.seed,
             fmt=fmt,
             audio_filename=audio_filename,
@@ -532,9 +812,6 @@ async def tts_generate(request: Request) -> Dict[str, Any]:
 
 @app.post("/api/tts/stream", tags=["TTS"], dependencies=[Depends(verify_api_key)])
 async def tts_stream(request: Request):
-    if engine.status != "ready":
-        raise HTTPException(status_code=503, detail=f"模型尚未就绪 (当前状态: {engine.status})")
-
     params, temp_wav_path = await _parse_tts_request(request)
     try:
         resolved = _resolve_generation_inputs(params, temp_wav_path)
@@ -542,23 +819,40 @@ async def tts_stream(request: Request):
         _cleanup_file(temp_wav_path)
         raise
 
+    engine_id = resolved["engine"]
+    backend = engine.get_backend(engine_id)
+    if backend.status != "ready" and not backend.has_local_weights():
+        _cleanup_file(temp_wav_path)
+        raise HTTPException(
+            status_code=503,
+            detail=f"引擎 {backend.label} 尚未就绪 (当前状态: {backend.status})",
+        )
+
     stream_fmt = "pcm" if params["format"] == "pcm" else "wav"
+    sr = engine.get_sample_rate(engine_id)
 
     async def _chunk_iterator() -> AsyncIterator[bytes]:
         try:
             if stream_fmt == "wav":
-                yield make_streaming_wav_header(sample_rate=engine.sample_rate)
+                yield make_streaming_wav_header(sample_rate=sr)
             async for chunk in engine.generate_streaming(
+                engine_id=engine_id,
                 text=resolved["text"],
                 control_instruction=resolved["effective_control"],
                 reference_wav_path=resolved["reference_wav_path"],
                 prompt_wav_path=resolved["prompt_wav_path"],
                 prompt_text=resolved["effective_prompt_text"],
                 cfg_value=params["cfg_value"],
-                inference_timesteps=params["inference_timesteps"],
+                inference_timesteps=resolved["inference_timesteps"],
                 normalize=params["normalize"],
-                denoise=params["denoise"],
+                denoise=resolved["denoise"],
                 seed=params["seed"],
+                language=resolved["language"] or None,
+                speed=resolved["speed"],
+                duration=resolved["duration"],
+                t_shift=resolved["t_shift"],
+                preprocess_prompt=resolved["preprocess_prompt"],
+                postprocess_output=resolved["postprocess_output"],
             ):
                 yield float32_to_pcm16_bytes(chunk)
         finally:
@@ -568,7 +862,8 @@ async def tts_stream(request: Request):
         _chunk_iterator(),
         media_type=get_mime_type(stream_fmt),
         headers={
-            "X-Sample-Rate": str(engine.sample_rate),
+            "X-Engine": engine_id,
+            "X-Sample-Rate": str(sr),
             "X-Audio-Channels": "1",
             "X-Audio-Format": stream_fmt,
             "Cache-Control": "no-cache",
@@ -586,7 +881,12 @@ async def list_voices() -> Dict[str, Any]:
         "builtin": BUILTIN_VOICES,
         "custom": custom_voices,
         "openai_aliases": [
-            {"id": k, "description": v} for k, v in OPENAI_VOICE_ALIASES.items()
+            {
+                "id": k,
+                "description": v,
+                "omnivoice_instruct": OPENAI_OMNIVOICE_ALIASES.get(k, ""),
+            }
+            for k, v in OPENAI_VOICE_ALIASES.items()
         ],
         "voices": [*custom_voices, *BUILTIN_VOICES],
     }
@@ -672,10 +972,17 @@ async def delete_voice(voice_id: str) -> Dict[str, Any]:
 async def list_history(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    engine_filter: Optional[str] = Query(default=None, alias="engine"),
     mode: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
 ) -> Dict[str, Any]:
-    return db.list_history(limit=limit, offset=offset, mode=mode, search=search)
+    return db.list_history(
+        limit=limit,
+        offset=offset,
+        engine=engine_filter,
+        mode=mode,
+        search=search,
+    )
 
 
 @app.get("/api/history/{item_id}/audio", tags=["History"])
@@ -686,10 +993,11 @@ async def get_history_audio(item_id: str):
     file_path = settings.OUTPUTS_DIR / item["audio_filename"]
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="音频文件不存在")
+    prefix = item.get("engine") or "voxcpm"
     return FileResponse(
         path=str(file_path),
         media_type=get_mime_type(item["format"]),
-        filename=f"voxcpm_{item_id}.{item['format']}",
+        filename=f"{prefix}_{item_id}.{item['format']}",
     )
 
 
@@ -754,7 +1062,6 @@ if settings.FRONTEND_DIST_DIR.is_dir():
 
 @app.get("/{full_path:path}", include_in_schema=False)
 async def serve_spa(full_path: str):
-    # Do not swallow API / OpenAI / OpenAPI paths
     if full_path.startswith(("api/", "v1/", "docs", "redoc", "openapi.json")):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
@@ -763,7 +1070,7 @@ async def serve_spa(full_path: str):
         return JSONResponse(
             status_code=200,
             content={
-                "message": "VoxCPM Studio API is running. Frontend has not been built yet (run npm run build in frontend/).",
+                "message": "VoxCPM & OmniVoice Studio API is running. Frontend has not been built yet (run npm run build in frontend/).",
                 "docs": "/docs",
             },
         )

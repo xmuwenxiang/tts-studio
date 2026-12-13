@@ -24,6 +24,7 @@ const MODE_LABELS: Record<string, { label: string; color: string }> = {
   voice_design: { label: '音色设计', color: 'bg-indigo-50 text-indigo-700' },
   controllable_clone: { label: '可控克隆', color: 'bg-emerald-50 text-emerald-700' },
   ultimate_clone: { label: '极致克隆', color: 'bg-amber-50 text-amber-700' },
+  voice_clone: { label: '声音克隆', color: 'bg-teal-50 text-teal-700' },
 };
 
 export const HistoryTab: React.FC<HistoryTabProps> = ({
@@ -34,23 +35,26 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
   onRefillToWorkbench,
   onNotify,
 }) => {
+  const [engineFilter, setEngineFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
 
   const filtered = useMemo(() => {
     return items.filter((it) => {
+      if (engineFilter !== 'all' && (it.engine || 'voxcpm2') !== engineFilter) return false;
       if (modeFilter !== 'all' && it.mode !== modeFilter) return false;
       if (search.trim()) {
         const q = search.trim().toLowerCase();
         const hit =
           it.text.toLowerCase().includes(q) ||
           it.voice_name.toLowerCase().includes(q) ||
-          it.control_instruction.toLowerCase().includes(q);
+          it.control_instruction.toLowerCase().includes(q) ||
+          (it.language || '').toLowerCase().includes(q);
         if (!hit) return false;
       }
       return true;
     });
-  }, [items, modeFilter, search]);
+  }, [items, engineFilter, modeFilter, search]);
 
   const handleDelete = async (item: HistoryItem) => {
     if (!window.confirm('确认删除这条历史记录及音频文件吗？')) return;
@@ -74,12 +78,51 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
   return (
     <div className="space-y-4">
       {/* Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Engine filter */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'all', label: `全部引擎 (${total})` },
+              { id: 'voxcpm2', label: 'VoxCPM2' },
+              { id: 'omnivoice', label: 'OmniVoice' },
+            ].map((eng) => (
+              <button
+                key={eng.id}
+                type="button"
+                onClick={() => setEngineFilter(eng.id)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  engineFilter === eng.id
+                    ? eng.id === 'omnivoice'
+                      ? 'bg-teal-600 text-white'
+                      : 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {eng.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索文本、音色、语种或描述..."
+              className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-3 text-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+            />
+          </div>
+        </div>
+
+        {/* Mode filter */}
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
           {[
-            { id: 'all', label: `全部 (${total})` },
-            { id: 'standard', label: '标准合成' },
+            { id: 'all', label: '全部模式' },
+            { id: 'standard', label: '标准/自动' },
             { id: 'voice_design', label: '音色设计' },
+            { id: 'voice_clone', label: 'OmniVoice 克隆' },
             { id: 'controllable_clone', label: '可控克隆' },
             { id: 'ultimate_clone', label: '极致克隆' },
           ].map((m) => (
@@ -87,26 +130,15 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
               key={m.id}
               type="button"
               onClick={() => setModeFilter(m.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
                 modeFilter === m.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  ? 'bg-slate-800 text-white'
+                  : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
               }`}
             >
               {m.label}
             </button>
           ))}
-        </div>
-
-        <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索文本、音色或描述..."
-            className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-3 text-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-          />
         </div>
       </div>
 
@@ -124,6 +156,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
       ) : (
         <div className="space-y-3">
           {filtered.map((item) => {
+            const isOmni = item.engine === 'omnivoice';
             const badge = MODE_LABELS[item.mode] || { label: item.mode, color: 'bg-slate-100 text-slate-700' };
             return (
               <div
@@ -133,11 +166,25 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                          isOmni ? 'bg-teal-100 text-teal-800' : 'bg-indigo-100 text-indigo-800'
+                        }`}
+                      >
+                        {isOmni ? 'OmniVoice' : 'VoxCPM2'}
+                      </span>
                       <span className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${badge.color}`}>
                         {badge.label}
                       </span>
                       <span className="text-xs font-medium text-slate-700">{item.voice_name || '默认音色'}</span>
-                      <span className="font-mono text-[11px] uppercase text-slate-400">{item.format}</span>
+                      {item.language && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                          {item.language}
+                        </span>
+                      )}
+                      <span className="font-mono text-[11px] uppercase text-slate-400">
+                        {item.format} · {item.sample_rate / 1000}kHz
+                      </span>
                       <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
                         <Clock className="h-3 w-3" />
                         {formatDate(item.created_at)}
@@ -147,15 +194,20 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
                     <p className="mt-2 text-sm leading-relaxed text-slate-800">{item.text}</p>
 
                     {item.control_instruction && (
-                      <p className="mt-1 text-xs text-indigo-600">指令：{item.control_instruction}</p>
+                      <p className={`mt-1 text-xs ${isOmni ? 'text-teal-700' : 'text-indigo-600'}`}>
+                        指令：{item.control_instruction}
+                      </p>
                     )}
 
                     <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-slate-500">
                       <span>时长 {item.duration.toFixed(2)}s</span>
                       <span>耗时 {item.inference_time.toFixed(2)}s</span>
-                      <span className="font-semibold text-indigo-600">RTF {item.rtf.toFixed(3)}x</span>
+                      <span className={`font-semibold ${isOmni ? 'text-teal-600' : 'text-indigo-600'}`}>
+                        RTF {item.rtf.toFixed(3)}x
+                      </span>
                       <span>CFG {item.cfg_value}</span>
                       <span>步数 {item.inference_timesteps}</span>
+                      {item.speed && item.speed !== 1 && <span>语速 {item.speed}x</span>}
                       {item.seed != null && <span>Seed {item.seed}</span>}
                     </div>
                   </div>
@@ -171,7 +223,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
                     </button>
                     <a
                       href={item.audio_url}
-                      download={`voxcpm_${item.id}.${item.format}`}
+                      download={`${item.engine || 'voxcpm'}_${item.id}.${item.format}`}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
                       <Download className="h-3.5 w-3.5" />
